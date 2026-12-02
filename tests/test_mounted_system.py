@@ -6,6 +6,7 @@ side-effect, but it's effective in picking up bugs.
 The site is shared and other people add content to it, so the test works
 inside uniquely named folders and never asserts on the whole site.
 """
+import os
 import shutil
 import uuid
 from pathlib import Path
@@ -74,3 +75,33 @@ def test_directory(fuse_sharepoint):
     finally:
         shutil.rmtree(general_dir, ignore_errors=True)
         shutil.rmtree(shared_docs_dir, ignore_errors=True)
+
+
+def test_file_written_in_many_chunks_reads_back_whole(fuse_sharepoint):
+    folder = Path(fuse_sharepoint) / "General" / f"remote-fuse-test-{uuid.uuid4().hex[:8]}"
+    folder.mkdir()
+    try:
+        content = os.urandom(1024 * 1024)
+        target = folder / "large.bin"
+        with open(target, "wb") as f:
+            for start in range(0, len(content), 4096):
+                f.write(content[start:start + 4096])
+                f.flush()
+        assert target.read_bytes() == content
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def test_deleted_open_file_does_not_overwrite_its_replacement(fuse_sharepoint):
+    folder = Path(fuse_sharepoint) / "General" / f"remote-fuse-test-{uuid.uuid4().hex[:8]}"
+    folder.mkdir()
+    try:
+        target = folder / "report.txt"
+        with open(target, "wb") as old:
+            old.write(b"old")
+            target.unlink()
+            target.write_bytes(b"replacement")
+            old.write(b" more")
+        assert target.read_bytes() == b"replacement"
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
