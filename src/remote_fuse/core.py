@@ -1,6 +1,7 @@
 import errno
 import os
 import stat
+import threading
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Protocol
 
@@ -79,6 +80,16 @@ class RemoteStat(fuse.Stat):
         self.st_ctime = datetime.now().timestamp()
 
 
+class OpenFile:
+    """Content of an open file, kept in memory until it is flushed."""
+
+    def __init__(self):
+        self.handles = 0
+        self.content: bytearray | None = None
+        self.dirty = False
+        self.lock = threading.Lock()
+
+
 class FuseRemoteFilesystem(Fuse):
     """FUSE implementation that delegates to a remote file system.
     
@@ -105,6 +116,8 @@ class FuseRemoteFilesystem(Fuse):
         self._operations_class = operations_class
 
         self.executor = AsyncExecutor()
+        self.open_files: dict[str, OpenFile] = {}
+        self.open_files_lock = threading.Lock()
 
         self.multithreaded = True
         self.fuse_args.setmod('foreground')
@@ -166,6 +179,11 @@ class FuseRemoteFilesystem(Fuse):
         logger.debug(f"getattr called for path: {path}")
         try:
             stat_obj = self.executor.run(self.operations._getattr(path))
+            entry = self.open_files.get(path)
+            if entry is not None:
+                with entry.lock:
+                    if entry.content is not None:
+                        stat_obj.st_size = len(entry.content)
             logger.debug(f"Got stat object for {path}: {vars(stat_obj)}")
             return stat_obj
         except ItemDoesntExist as e:
@@ -182,6 +200,7 @@ class FuseRemoteFilesystem(Fuse):
             # Create empty file in remote storage
             file_id = self.executor.run(self.operations._create_file(path))
             logger.info(f"Created new file {path} with ID {file_id}")
+            self._add_handle(path)
             return (file_id, False)
         except Exception as e:
             logger.error(f"Create failed: {e}")
@@ -229,6 +248,10 @@ class FuseRemoteFilesystem(Fuse):
         try:
             logger.debug(f"Renaming file: {old_path} to {new_path}")
             self.executor.run(self.operations._rename_file(old_path, new_path))
+            with self.open_files_lock:
+                for path in list(self.open_files):
+                    if path == old_path or path.startswith(old_path + "/"):
+                        self.open_files[new_path + path[len(old_path):]] = self.open_files.pop(path)
             return 0
         except ItemDoesntExist as e:
             logger.error(f"Item doesn't exist: {e}")
@@ -247,10 +270,12 @@ class FuseRemoteFilesystem(Fuse):
         """Read data from a file."""
         logger.debug(f"Reading file: {path} of size {size} offset: {offset}")
         try:
-            # Fetch content directly from remote storage
+            entry = self.open_files.get(path)
+            if entry is not None:
+                with entry.lock:
+                    if entry.content is not None:
+                        return bytes(entry.content[offset:offset + size])
             content = self.executor.run(self.operations._fetch_file_content(path))
-
-            # Return requested portion
             return content[offset:offset + size]
         except ItemDoesntExist as e:
             logger.error(f"Item doesn't exist: {e}")
@@ -260,37 +285,69 @@ class FuseRemoteFilesystem(Fuse):
             return -errno.EIO
 
     def write(self, path: str, data: bytes, offset: int, fh=None) -> int:
-        """Write data to a file."""
+        """Write data to the in-memory copy of an open file."""
         logger.debug(f"Writing to file: {path}, {len(data)} bytes at offset: {offset}")
+        entry = self.open_files.get(path)
+        if entry is None:
+            return -errno.EBADF
         try:
-            # A write replaces bytes; truncation is a separate operation.
-            current_content = b""
-            try:
-                current_content = self.executor.run(self.operations._fetch_file_content(path))
-            except ItemDoesntExist:
-                # File might not exist yet.
-                pass
-
-            # If offset is beyond current size, pad with zeros
-            if offset > len(current_content):
-                current_content = current_content + b"\0" * (offset - len(current_content))
-
-            # Create new content by replacing a portion of current content with new data
-            if offset + len(data) > len(current_content):
-                # Append or partial overwrite
-                new_content = current_content[:offset] + data
-            else:
-                # Insert in the middle
-                new_content = current_content[:offset] + data + current_content[offset + len(data):]
-
-            # Upload to remote storage
-            self.executor.run(self.operations._upload_file_content(path, new_content))
-
-            # Return number of bytes written
+            with entry.lock:
+                content = self._load(path, entry)
+                if offset > len(content):
+                    content.extend(b"\0" * (offset - len(content)))
+                content[offset:offset + len(data)] = data
+                entry.dirty = True
             return len(data)
         except Exception as e:
             logger.error(f"Write failed: {e}")
             return -errno.EIO
+
+    def flush(self, path: str, fh=None) -> int:
+        """Upload the file if it changed since the last upload."""
+        entry = self.open_files.get(path)
+        if entry is None:
+            return 0
+        with entry.lock:
+            return self._upload_if_dirty(path, entry)
+
+    def fsync(self, path: str, datasync: int, fh=None) -> int:
+        return self.flush(path)
+
+    def release(self, path: str, flags: int, fh=None) -> int:
+        """Upload unsaved changes and forget the file once its last handle closes."""
+        entry = self.open_files.get(path)
+        if entry is None:
+            return 0
+        with entry.lock:
+            result = self._upload_if_dirty(path, entry)
+            with self.open_files_lock:
+                entry.handles -= 1
+                if entry.handles <= 0 and self.open_files.get(path) is entry:
+                    del self.open_files[path]
+        return result
+
+    def _upload_if_dirty(self, path: str, entry: OpenFile) -> int:
+        """Upload the entry's content; the caller holds `entry.lock`."""
+        if not entry.dirty:
+            return 0
+        try:
+            self.executor.run(self.operations._upload_file_content(path, bytes(entry.content)))
+        except Exception as e:
+            logger.error(f"Upload failed for {path}: {e}")
+            return -errno.EIO
+        entry.dirty = False
+        return 0
+
+    def _add_handle(self, path: str) -> None:
+        with self.open_files_lock:
+            self.open_files.setdefault(path, OpenFile()).handles += 1
+
+    def _load(self, path: str, entry: OpenFile) -> bytearray:
+        """Return the file's in-memory content, downloading it on first use."""
+        if entry.content is None:
+            remote = self.executor.run(self.operations._fetch_file_content(path))
+            entry.content = bytearray(remote)
+        return entry.content
 
     def access(self, path: str, mode):
         """Check file access permissions."""
@@ -311,9 +368,9 @@ class FuseRemoteFilesystem(Fuse):
             # Check if this is a create operation
             if flags & os.O_CREAT:
                 self.executor.run(self.operations._create_file(path))
-                return 0
-            # For regular open, just verify the file exists
-            self.executor.run(self.operations._getattr(path))
+            else:
+                self.executor.run(self.operations._getattr(path))
+            self._add_handle(path)
             return 0
         except ItemDoesntExist:
             return -errno.ENOENT
@@ -325,7 +382,15 @@ class FuseRemoteFilesystem(Fuse):
         """Truncate a file to a specified length."""
         logger.debug(f"Truncating file: {path} to length: {length}")
         try:
-            # Implement proper truncate operation
+            entry = self.open_files.get(path)
+            if entry is not None:
+                with entry.lock:
+                    if self.open_files.get(path) is entry:
+                        content = self._load(path, entry)
+                        del content[length:]
+                        content.extend(b"\0" * (length - len(content)))
+                        entry.dirty = True
+                        return 0
             if hasattr(self.operations, '_truncate_file'):
                 # Use dedicated truncate if available
                 self.executor.run(self.operations._truncate_file(path, length))

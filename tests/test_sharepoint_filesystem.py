@@ -41,6 +41,12 @@ def names(entries):
     return [e.name for e in entries if e.name not in [".", ".."]]
 
 
+def write_file(fs: FuseRemoteFilesystem, path: str, data: bytes):
+    assert fs.open(path, os.O_CREAT | os.O_WRONLY) == 0
+    assert fs.write(path, data, 0) == len(data)
+    assert fs.release(path, os.O_WRONLY) == 0
+
+
 def remove_tree(fs: FuseRemoteFilesystem, path: str):
     entries = fs.readdir(path, 0)
     if isinstance(entries, int):
@@ -83,8 +89,8 @@ def test_readdir_sharepoint(fs: FuseRemoteFilesystem, shared_docs: str):
 
     subdir_path = f"{shared_docs}/test_folder"
     assert fs.mkdir(subdir_path) is None
-    assert fs.write(f"{subdir_path}/test1.txt", b"first", 0) == 5
-    assert fs.write(f"{subdir_path}/test2.txt", b"second", 0) == 6
+    write_file(fs, f"{subdir_path}/test1.txt", b"first")
+    write_file(fs, f"{subdir_path}/test2.txt", b"second")
 
     assert names(fs.readdir(shared_docs, 0)) == ["test_folder"]
     assert is_directory(fs.getattr(subdir_path))
@@ -102,7 +108,7 @@ def test_readdir_empty_folder_sharepoint(fs: FuseRemoteFilesystem, general: str)
 def test_read_file_sharepoint(fs: FuseRemoteFilesystem, shared_docs: str):
     file_path = f"{shared_docs}/test3.txt"
     expected = b"Another test file" * 50
-    fs.write(file_path, expected, 0)
+    write_file(fs, file_path, expected)
 
     file_attrs = fs.getattr(file_path)
     assert file_attrs.st_size == len(expected)
@@ -133,7 +139,7 @@ def test_delete_empty_directory_sharepoint(fs: FuseRemoteFilesystem, shared_docs
 def test_create_file_sharepoint(fs: FuseRemoteFilesystem, shared_docs: str):
     sharepoint_path = f"{shared_docs}/test_file.txt"
 
-    fs.write(sharepoint_path, b"custom content", 0)
+    write_file(fs, sharepoint_path, b"custom content")
     file_attrs = fs.getattr(sharepoint_path)
     file_contents = fs.read(sharepoint_path, file_attrs.st_size, 0)
 
@@ -142,7 +148,7 @@ def test_create_file_sharepoint(fs: FuseRemoteFilesystem, shared_docs: str):
 
 def test_delete_file_sharepoint(fs: FuseRemoteFilesystem, shared_docs: str):
     sharepoint_path = f"{shared_docs}/test_file.txt"
-    fs.write(sharepoint_path, b"custom content", 0)
+    write_file(fs, sharepoint_path, b"custom content")
 
     fs.unlink(sharepoint_path)
 
@@ -155,7 +161,7 @@ def test_rename_file_sharepoint(fs: FuseRemoteFilesystem, shared_docs: str):
     new_path = f"{shared_docs}/new_test_file.txt"
 
     # create file
-    fs.write(old_path, b"custom content", 0)
+    write_file(fs, old_path, b"custom content")
 
     # rename it
     fs.rename(old_path, new_path)
@@ -177,7 +183,7 @@ def test_rename_file_different_parent_sharepoint(
     new_path = f"{general}/test_file.txt"
 
     # create file
-    fs.write(old_path, b"custom content", 0)
+    write_file(fs, old_path, b"custom content")
 
     # rename it
     fs.rename(old_path, new_path)
