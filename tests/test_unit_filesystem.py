@@ -133,3 +133,47 @@ def test_backend_is_created_only_when_needed(modules, monkeypatch):
     assert filesystem.operations is backend.return_value
     assert filesystem.operations is backend.return_value
     backend.assert_called_once_with()
+
+
+def _sharepoint_upload(sharepoint, monkeypatch, put_results):
+    operations = sharepoint.SharePointOperations.__new__(sharepoint.SharePointOperations)
+    operations._get_item_id = AsyncMock(return_value="file-id")
+    operations.graph_client = MagicMock()
+    operations.drive_id = "drive-id"
+    builder = operations.graph_client.drives.by_drive_id.return_value.items.by_drive_item_id
+    put = builder.return_value.content.put = AsyncMock(side_effect=put_results)
+    monkeypatch.setattr(sharepoint.asyncio, "sleep", AsyncMock())
+    return operations, put
+
+
+def test_upload_retries_after_sharepoint_conflict(modules, monkeypatch):
+    _, sharepoint = modules
+    conflict = sharepoint.APIError(response_status_code=409)
+    operations, put = _sharepoint_upload(sharepoint, monkeypatch, [conflict, None])
+    asyncio.run(operations._upload_file_content("/file", b"data"))
+    assert [c.args for c in put.await_args_list] == [(b"data",), (b"data",)]
+
+
+def test_upload_gives_up_on_persistent_conflict(modules, monkeypatch):
+    _, sharepoint = modules
+    conflict = sharepoint.APIError(response_status_code=409)
+    operations, _ = _sharepoint_upload(sharepoint, monkeypatch, [conflict] * 10)
+    with pytest.raises(sharepoint.APIError) as raised:
+        asyncio.run(operations._upload_file_content("/file", b"data"))
+    assert raised.value.response_status_code == 409
+
+
+def test_upload_does_not_retry_other_errors(modules, monkeypatch):
+    _, sharepoint = modules
+    forbidden = sharepoint.APIError(response_status_code=403)
+    operations, put = _sharepoint_upload(sharepoint, monkeypatch, [forbidden, None])
+    with pytest.raises(sharepoint.APIError) as raised:
+        asyncio.run(operations._upload_file_content("/file", b"data"))
+    assert raised.value.response_status_code == 403
+    assert put.await_count == 1
+
+
+def test_failed_upload_reports_write_error(fs):
+    import errno
+    fs.operations._upload_file_content.side_effect = RuntimeError("upload failed")
+    assert fs.write("/file", b"X", 0) == -errno.EIO

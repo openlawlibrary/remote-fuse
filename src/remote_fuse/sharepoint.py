@@ -1,3 +1,4 @@
+import asyncio
 import os
 import stat
 from datetime import datetime
@@ -16,6 +17,8 @@ from msgraph.generated.models.drive_item import DriveItem
 from msgraph.generated.models.file import File
 from msgraph.generated.models.folder import Folder
 from msgraph.generated.models.item_reference import ItemReference
+
+UPLOAD_ATTEMPTS = 3
 
 class SharePointOperations(RemoteOperations):
     def __init__(self, tenant_id=None, client_id=None, site_id=None, client_secret=None):
@@ -339,10 +342,16 @@ class SharePointOperations(RemoteOperations):
                 # File doesn't exist yet, create it
                 item_id = await self._create_file(path)
 
-            # Upload content
-            await self.graph_client.drives.by_drive_id(self.drive_id).items.by_drive_item_id(item_id).content.put(
-                content
-            )
+            item = self.graph_client.drives.by_drive_id(self.drive_id).items.by_drive_item_id(item_id)
+            for attempt in range(1, UPLOAD_ATTEMPTS + 1):
+                try:
+                    await item.content.put(content)
+                    return
+                except APIError as e:
+                    if e.response_status_code != 409 or attempt == UPLOAD_ATTEMPTS:
+                        raise
+                    logger.warning(f"Upload conflict for {path}, attempt {attempt}: {e}")
+                    await asyncio.sleep(attempt)
         except Exception as e:
             logger.error(f"Failed to upload content for {path}: {e}")
             raise
